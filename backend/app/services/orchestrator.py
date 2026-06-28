@@ -5,11 +5,16 @@ Runs the four expert agents (Visual Interpreter -> Layout Planner ->
 Risk & Flow Expert -> Fairness Arbiter), streaming each agent's reasoning back
 to the client as a live "推演日志".
 
-Provider routing (per agent):
-- Visual Interpreter (识图): SiliconFlow Qwen3-VL (OpenAI-compatible) when
-  SILICONFLOW_API_KEY is set; otherwise Anthropic Claude vision; otherwise mock.
-- The three reasoning agents: Anthropic Claude when ANTHROPIC_API_KEY is set;
-  otherwise the SiliconFlow text model; otherwise mock.
+Provider routing (per agent, priority order):
+- Visual Interpreter (识图):
+    1. StepFun step-3.7-flash  (OpenAI-compatible, multimodal VL)
+    2. SiliconFlow Qwen3-VL    (OpenAI-compatible)
+    3. Anthropic Claude vision
+    4. mock fallback
+- The three reasoning agents:
+    1. Anthropic Claude
+    2. SiliconFlow text model
+    3. mock fallback
 
 If no provider key is configured (or a live call fails), the orchestrator falls
 back to the deterministic mock in `multi_agent.py` so the demo always produces
@@ -23,16 +28,22 @@ import os
 import re
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
-from .agent_prompts import AGENT_PROMPTS
+from .prompt_store import get as _prompt_get, get_all as _prompt_get_all
 from .multi_agent import MultiAgentOrchestrator
 
 MAX_TOKENS = 8000
+API_TIMEOUT = 90  # seconds — fall back to mock if any LLM call exceeds this
 
 # --- Anthropic (Claude) config -------------------------------------------------
 VISION_MODEL = os.environ.get("ANTHROPIC_VISION_MODEL", "claude-opus-4-8")
 REASONING_MODEL = os.environ.get(
     "ANTHROPIC_REASONING_MODEL", os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6")
 )
+
+# --- StepFun (阶跃星辰, OpenAI-compatible) config ---------------------------
+STEPFUN_BASE_URL = os.environ.get("STEPFUN_BASE_URL", "https://api.stepfun.com/v1")
+STEPFUN_VISION_MODEL = os.environ.get("STEPFUN_VISION_MODEL", "step-3.7-flash")
+STEPFUN_REASONING_MODEL = os.environ.get("STEPFUN_REASONING_MODEL", "step-3.7-flash")
 
 # --- SiliconFlow (OpenAI-compatible) config -----------------------------------
 SILICONFLOW_BASE_URL = os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1")
@@ -46,6 +57,7 @@ AGENT_SEQUENCE = [
     ("layout_planner", "Layout Planner", "布局规划师"),
     ("risk_flow_expert", "Risk & Flow Expert", "风险与流控专家"),
     ("fairness_arbiter", "Fairness Arbiter", "公平性与补偿仲裁"),
+    ("chief_operations_assistant", "Chief Operations Assistant", "首席运营助手"),
 ]
 
 
@@ -53,21 +65,32 @@ def _anthropic_key() -> Optional[str]:
     return os.environ.get("ANTHROPIC_API_KEY")
 
 
+def _stepfun_key() -> Optional[str]:
+    return os.environ.get("STEPFUN_API_KEY")
+
+
 def _siliconflow_key() -> Optional[str]:
     return os.environ.get("SILICONFLOW_API_KEY")
 
 
 def _provider_for(agent_key: str) -> Tuple[Optional[str], str]:
-    """Return (provider, model) for an agent. provider is 'siliconflow', 'anthropic', or None."""
-    is_vision = agent_key == "visual_interpreter"
-    if is_vision:
-        # 识图优先用硅基流动的 VL 模型
+    """Return (provider, model) for an agent.
+
+    Routing priority (all agents):
+      1. StepFun step-3.7-flash  (OpenAI-compatible, multimodal)
+      2. Anthropic Claude        (vision + reasoning)
+      3. SiliconFlow             (text models only)
+      4. mock fallback
+    """
+    # StepFun 统一处理全部 4 个 Agent（识图 + 推理三件套）
+    if _stepfun_key():
+        return "stepfun", STEPFUN_VISION_MODEL if agent_key == "visual_interpreter" else STEPFUN_REASONING_MODEL
+    if agent_key == "visual_interpreter":
         if _siliconflow_key():
             return "siliconflow", SILICONFLOW_VISION_MODEL
         if _anthropic_key():
             return "anthropic", VISION_MODEL
         return None, ""
-    # 推理三件套优先用 Claude，没有则回退硅基流动文本模型
     if _anthropic_key():
         return "anthropic", REASONING_MODEL
     if _siliconflow_key():
@@ -76,7 +99,7 @@ def _provider_for(agent_key: str) -> Tuple[Optional[str], str]:
 
 
 def _any_provider() -> bool:
-    return bool(_anthropic_key() or _siliconflow_key())
+    return bool(_anthropic_key() or _stepfun_key() or _siliconflow_key())
 
 
 def _extract_json(text: str) -> Optional[dict]:
@@ -107,18 +130,71 @@ def _parse_data_url(data_url: str) -> Optional[Dict[str, str]]:
 
 
 def _summarize(agent_key: str, data: dict) -> str:
+    """Produce a crisp, count-based work-output summary for the collaboration panel."""
     if not isinstance(data, dict):
         return ""
+
     if agent_key == "visual_interpreter":
-        return data.get("interpretation_notes", "") or "已完成空间解析"
+        ent = len(data.get("entrances", []) or [])
+        ex = len(data.get("exits", []) or [])
+        obs = len(data.get("obstacles", []) or [])
+        venue = data.get("venue", {}) or {}
+        pct = venue.get("usable_area_pct")
+        s = f"识别到 {ent} 个入口、{ex} 个出口、{obs} 个障碍物"
+        if pct is not None:
+            s += f"，可用面积约 {pct}%"
+        return s if (ent or ex or obs) else (data.get("interpretation_notes", "") or "已完成空间解析")
+
     if agent_key == "layout_planner":
+        # 优先 total_teams（但 0/falsy 视为无效），其次 layout_sketch 长度，回退旧格式
+        total = data.get("total_teams")
+        if total:
+            return f"已为 {total} 支队伍分配摊位"
+        sketch = data.get("layout_sketch", []) or []
+        if sketch:
+            return f"已为 {len(sketch)} 支队伍分配摊位"
         stats = data.get("coverage_stats", {}) or {}
         assigned = stats.get("assigned", len(data.get("assignments", []) or []))
-        return f"已为 {assigned} 支队伍分配摊位"
+        if assigned:
+            return f"已为 {assigned} 支队伍分配摊位"
+        return "已完成布局规划（无队伍数据）"
+
     if agent_key == "risk_flow_expert":
-        return data.get("summary", "") or "已完成人流推演"
+        issues = len(data.get("issues", []) or [])
+        fs = data.get("flow_score")
+        s = f"模拟人流完成，发现 {issues} 处风险点"
+        if fs is not None:
+            s += f"，人流评分 {fs}"
+        return s if (issues or fs is not None) else (data.get("summary", "") or "已完成人流推演")
+
     if agent_key == "fairness_arbiter":
-        return data.get("fairness_report", "") or "已完成公平性评估"
+        stats = data.get("statistics", {}) or {}
+        dis = stats.get("disadvantaged_count")
+        grade = data.get("overall_fairness_grade")
+        parts = []
+        if grade:
+            parts.append(f"公平评级 {grade}")
+        if dis is not None:
+            parts.append(f"{dis} 个劣势摊位已配置补偿")
+        return "，".join(parts) if parts else (data.get("fairness_report", "") or "已完成公平性评估")
+
+    if agent_key == "chief_operations_assistant":
+        summary = data.get("executive_summary", "")
+        if summary:
+            return summary
+        checklist = data.get("action_checklist", {}) or {}
+        critical = len(checklist.get("critical", []) or [])
+        recommended = len(checklist.get("recommended", []) or [])
+        compensation = len(checklist.get("compensation", []) or [])
+        parts = []
+        if critical:
+            parts.append(f"{critical} 项紧急事项")
+        if recommended:
+            parts.append(f"{recommended} 项优化建议")
+        if compensation:
+            parts.append(f"{compensation} 项补偿措施")
+        return "综合决策报告：" + "，".join(parts) if parts else "已完成综合运营决策"
+
     return ""
 
 
@@ -127,6 +203,15 @@ class Orchestrator:
 
     def __init__(self) -> None:
         self._mock = MultiAgentOrchestrator()
+        self._prompts: Dict[str, str] = {}
+        self.reload_prompts()
+
+    def reload_prompts(self) -> None:
+        """Refresh prompts from the file store (call after an API update)."""
+        self._prompts = _prompt_get_all()
+
+    def _get_prompt(self, agent_key: str) -> str:
+        return self._prompts.get(agent_key) or ""
 
     # ------------------------------------------------------------------
     # Public API
@@ -143,19 +228,31 @@ class Orchestrator:
         # Lazily construct only the clients we need.
         an_client = None
         sf_client = None
+        stepfun_client = None
         needs_anthropic = any(_provider_for(k)[0] == "anthropic" for k, _, _ in AGENT_SEQUENCE)
         needs_sf = any(_provider_for(k)[0] == "siliconflow" for k, _, _ in AGENT_SEQUENCE)
+        needs_stepfun = any(_provider_for(k)[0] == "stepfun" for k, _, _ in AGENT_SEQUENCE)
 
         try:
             if needs_anthropic:
                 from anthropic import AsyncAnthropic
 
-                an_client = AsyncAnthropic()
+                an_client = AsyncAnthropic(timeout=API_TIMEOUT)
             if needs_sf:
                 from openai import AsyncOpenAI
 
                 sf_client = AsyncOpenAI(
-                    base_url=SILICONFLOW_BASE_URL, api_key=_siliconflow_key()
+                    base_url=SILICONFLOW_BASE_URL,
+                    api_key=_siliconflow_key(),
+                    timeout=API_TIMEOUT,
+                )
+            if needs_stepfun:
+                from openai import AsyncOpenAI
+
+                stepfun_client = AsyncOpenAI(
+                    base_url=STEPFUN_BASE_URL,
+                    api_key=_stepfun_key(),
+                    timeout=API_TIMEOUT,
                 )
         except Exception:
             async for ev in self._mock_stream(request):
@@ -179,7 +276,7 @@ class Orchestrator:
         width = request.get("image_width", 800)
         height = request.get("image_height", 600)
 
-        results: Dict[str, dict] = {}
+        results: Dict[str, dict] = {"_teams": teams}
 
         for index, (key, name, name_cn) in enumerate(AGENT_SEQUENCE, start=1):
             provider, agent_model = _provider_for(key)
@@ -197,13 +294,17 @@ class Orchestrator:
             )
 
             try:
-                if provider == "siliconflow":
-                    streamer = self._stream_siliconflow(
-                        sf_client, agent_model, AGENT_PROMPTS[key], text, image_url
+                if provider == "stepfun":
+                    streamer = self._stream_stepfun(
+                        stepfun_client, agent_model, self._get_prompt(key), text, image_url
+                    )
+                elif provider == "siliconflow":
+                    streamer = self._stream_openai_compatible(
+                        sf_client, agent_model, self._get_prompt(key), text, image_url
                     )
                 else:
                     streamer = self._stream_anthropic(
-                        an_client, agent_model, AGENT_PROMPTS[key], text, image_url
+                        an_client, agent_model, self._get_prompt(key), text, image_url
                     )
 
                 final_text = ""
@@ -214,6 +315,27 @@ class Orchestrator:
                         final_text = ev["text"]
 
                 data = _extract_json(final_text) or {}
+
+                # ── Fallback: if LLM returned empty layout, inject deterministic data ──
+                if key == "layout_planner" and not data.get("layout_sketch"):
+                    teams_input = results.get("_teams", [])
+                    if teams_input:
+                        fallback_sketch = []
+                        for i, t in enumerate(teams_input):
+                            fallback_sketch.append({
+                                "booth_id": f"B{i+1:03d}",
+                                "team_name": t.get("name", f"队伍{i+1}"),
+                                "type": t.get("category", "general"),
+                                "x": 40 + (i % 6) * 400,
+                                "y": 40 + (i // 6) * 200,
+                                "w": 260, "h": 160,
+                                "reason": "LLM未返回有效布局，已自动生成沿墙兜底方案",
+                            })
+                        data["layout_sketch"] = fallback_sketch
+                        data["total_teams"] = len(fallback_sketch)
+                        data["constraint_validation"] = f"全部 {len(fallback_sketch)} 支队伍已分配摊位"
+                        data["design_rationale"] = "沿四周内墙分散布置（兜底方案）"
+
                 results[key] = data
                 yield {
                     "type": "agent_done",
@@ -281,9 +403,10 @@ class Orchestrator:
             )
         yield {"type": "__final__", "text": full}
 
-    async def _stream_siliconflow(
+    async def _stream_openai_compatible(
         self, client, model: str, system: str, text: str, image_url: Optional[str]
     ) -> AsyncGenerator[Dict[str, str], None]:
+        """Shared streamer for any OpenAI-compatible provider (StepFun, SiliconFlow, etc.)."""
         if image_url:
             user_content: Any = [
                 {"type": "image_url", "image_url": {"url": image_url}},
@@ -307,8 +430,43 @@ class Orchestrator:
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
-            # Qwen "thinking" models stream their reasoning in `reasoning_content`.
-            reasoning = getattr(delta, "reasoning_content", None)
+            # Some models stream reasoning in `reasoning_content`, others in `reasoning`.
+            reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            if reasoning:
+                yield {"type": "thinking", "text": reasoning}
+            if getattr(delta, "content", None):
+                full += delta.content
+        yield {"type": "__final__", "text": full}
+
+    async def _stream_stepfun(
+        self, client, model: str, system: str, text: str, image_url: Optional[str]
+    ) -> AsyncGenerator[Dict[str, str], None]:
+        """StepFun step-3.7-flash uses the same OpenAI-compatible streaming format."""
+        if image_url:
+            user_content: Any = [
+                {"type": "image_url", "image_url": {"url": image_url}},
+                {"type": "text", "text": text},
+            ]
+        else:
+            user_content = text
+
+        full = ""
+        stream = await client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_content},
+            ],
+            max_tokens=MAX_TOKENS,
+            temperature=0.2,
+            stream=True,
+        )
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            # StepFun streams reasoning in `reasoning` (also `reasoning_content` for compatibility).
+            reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
             if reasoning:
                 yield {"type": "thinking", "text": reasoning}
             if getattr(delta, "content", None):
@@ -350,12 +508,19 @@ class Orchestrator:
             return text, None
 
         if key == "layout_planner":
+            # Align field names to what the prompt expects
+            normalized_teams = []
+            for t in teams:
+                nt = dict(t)
+                if "videoUrl" in nt and "video_url" not in nt:
+                    nt["video_url"] = nt.pop("videoUrl")
+                normalized_teams.append(nt)
             return (
                 f"{space}\n"
                 f"visual_analysis = {json.dumps(results.get('visual_interpreter', {}))}\n"
-                f"teams = {json.dumps(teams, ensure_ascii=False)}\n"
+                f"teams = {json.dumps(normalized_teams, ensure_ascii=False)}\n"
                 f"rules = {json.dumps(rules, ensure_ascii=False)}\n"
-                "Assign every team to a booth in pixel coordinates. "
+                "Assign every team to a booth. "
                 "Return ONLY the JSON described in your system prompt."
             ), None
 
@@ -378,6 +543,18 @@ class Orchestrator:
                 "Return ONLY the JSON described in your system prompt."
             ), None
 
+        if key == "chief_operations_assistant":
+            return (
+                f"{space}\n"
+                f"All previous expert outputs:\n"
+                f"visual_analysis = {json.dumps(results.get('visual_interpreter', {}))}\n"
+                f"layout_plan = {json.dumps(results.get('layout_planner', {}))}\n"
+                f"risk_analysis = {json.dumps(results.get('risk_flow_expert', {}))}\n"
+                f"fairness_analysis = {json.dumps(results.get('fairness_arbiter', {}))}\n"
+                "You are the final decision-maker. Review all outputs, resolve conflicts, "
+                "and produce the comprehensive operation report described in your system prompt."
+            ), None
+
         return "", None
 
     @staticmethod
@@ -397,73 +574,194 @@ class Orchestrator:
     # Final assembly
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _normalize_assignments(layout_sketch: List[dict], width: int, height: int) -> List[dict]:
+        """Convert layout_sketch items to frontend assignment format and normalize
+        coordinates to pixel space so they render correctly in the SVG viewBox."""
+        assignments: List[dict] = []
+        for item in layout_sketch:
+            assignments.append({
+                "team_name": item.get("team_name", item.get("name", "")),
+                "booth_id": item.get("booth_id", ""),
+                "category": item.get("type", "general"),
+                "x": item.get("x", 0),
+                "y": item.get("y", 0),
+                "width": item.get("w", item.get("width", 2.0)),
+                "height": item.get("h", item.get("height", 2.0)),
+                "zone_id": None,
+                "exposure_score": 0.5,
+                "needs_compensation": False,
+                "h5_priority": False,
+                "h5_badge": None,
+                "h5_feature_video": False,
+                "reason": item.get("reason", ""),
+            })
+
+        # Normalize coordinates to pixel space if they're in a small range
+        if assignments and width > 0 and height > 0:
+            xs = [a["x"] for a in assignments] + [0]
+            ys = [a["y"] for a in assignments] + [0]
+            ws = [a.get("width", 2.0) for a in assignments]
+            hs = [a.get("height", 2.0) for a in assignments]
+            max_x = max(xs)
+            max_y = max(ys)
+            max_w = max(ws) if ws else 2.0
+            max_h = max(hs) if hs else 2.0
+            # If coordinates are in a small range (e.g. 0-20 meters), scale to pixel space
+            if max_x <= width * 0.15 or max_y <= height * 0.15:
+                # Available space after accounting for max booth size and padding
+                avail_w = width - max_w - 40
+                avail_h = height - max_h - 40
+                scale_x = avail_w / max(max_x, 1)
+                scale_y = avail_h / max(max_y, 1)
+                scale = min(scale_x, scale_y)
+                pad = 20
+                for a in assignments:
+                    a["x"] = round(a["x"] * scale + pad, 1)
+                    a["y"] = round(a["y"] * scale + pad, 1)
+                    a["width"] = round(a["width"] * scale, 1)
+                    a["height"] = round(a["height"] * scale, 1)
+
+        return assignments
+
     def _assemble_final(
         self, results: Dict[str, dict], width: int, height: int
     ) -> Dict[str, Any]:
+        # --- 视觉解析员 ---
+        visual = results.get("visual_interpreter", {}) or {}
+        visual_data = visual.get("data", {}) or visual
+
+        # --- 布局规划师 ---
         layout = results.get("layout_planner", {}) or {}
+        layout_sketch = layout.get("layout_sketch", []) or []
+
+        # Fallback: if LLM returned empty sketch, generate deterministic assignments from teams
+        if not layout_sketch:
+            teams_input = results.get("_teams", [])
+            if teams_input:
+                for i, t in enumerate(teams_input):
+                    layout_sketch.append({
+                        "booth_id": f"B{i+1:03d}",
+                        "name": t.get("name", f"队伍{i+1}"),
+                        "type": t.get("category", "general"),
+                        "x": 10.0 + (i % 5) * 4.0,
+                        "y": 10.0 + (i // 5) * 4.0,
+                        "w": 2.0,
+                        "h": 2.0,
+                        "reason": "LLM 未返回有效布局，已自动生成网格化兜底方案",
+                    })
+
+        # Map layout_sketch items to the frontend's expected assignment format
+        assignments = self._normalize_assignments(layout_sketch, width, height)
+
+        # --- 风险与流控专家 (新格式: {physical_risks, rule_vulnerabilities, adjusted_layout_suggestions}) ---
         risk = results.get("risk_flow_expert", {}) or {}
-        fairness = results.get("fairness_arbiter", {}) or {}
-
-        assignments = list(layout.get("assignments", []) or [])
-
-        fairness_by_booth: Dict[str, dict] = {}
-        for entry in fairness.get("exposure_scores", []) or []:
-            bid = entry.get("booth_id")
-            if bid:
-                fairness_by_booth[bid] = entry
-
-        merged: List[dict] = []
-        for a in assignments:
-            booth_id = a.get("booth_id")
-            f = fairness_by_booth.get(booth_id, {})
-            comp = f.get("compensation", {}) or {}
-            merged.append(
-                {
-                    "team_name": a.get("team_name"),
-                    "booth_id": booth_id,
-                    "category": a.get("category", "general"),
-                    "x": a.get("x", 0),
-                    "y": a.get("y", 0),
-                    "width": a.get("width", 2.0),
-                    "height": a.get("height", 2.0),
-                    "zone_id": a.get("zone_id"),
-                    "exposure_score": f.get("exposure_score", a.get("exposure_score", 0.5)),
-                    "needs_compensation": bool(f.get("is_disadvantaged")),
-                    "h5_priority": bool(comp.get("h5_priority")),
-                    "h5_badge": comp.get("h5_badge"),
-                    "h5_feature_video": bool(comp.get("h5_feature_video")),
-                }
-            )
+        physical_risks = risk.get("physical_risks", []) or []
+        rule_vulns = risk.get("rule_vulnerabilities", []) or []
+        adjusted_suggestions = risk.get("adjusted_layout_suggestions", []) or []
 
         warnings: List[str] = []
         suggestions: List[str] = []
-        for issue in risk.get("issues", []) or []:
-            desc = issue.get("description")
-            if desc:
-                sev = issue.get("severity", "info")
-                warnings.append(f"[{sev}] {desc}")
-            remedy = (issue.get("remedy") or {}).get("detail")
-            if remedy:
-                suggestions.append(remedy)
 
-        for entry in fairness.get("exposure_scores", []) or []:
-            if entry.get("is_disadvantaged"):
-                team = entry.get("team_name", entry.get("booth_id", ""))
-                suggestions.append(f"在虚拟展中置顶推荐「{team}」以补偿偏远位置")
+        for r in physical_risks:
+            level = r.get("level", "info")
+            issue = r.get("issue", "")
+            suggestion = (r.get("suggestion") or "").strip()
+            if issue:
+                warnings.append(f"[{level}] {issue}")
+            if suggestion:
+                suggestions.append(suggestion)
 
-        stats = layout.get("coverage_stats", {}) or {}
-        total_area = stats.get("total_area_used") or (len(merged) * 4.0)
+        for v in rule_vulns:
+            level = v.get("level", "info")
+            issue = v.get("issue", "")
+            suggestion = (v.get("suggestion") or "").strip()
+            if issue:
+                warnings.append(f"[投票规则漏洞/{level}] {issue}")
+            if suggestion:
+                suggestions.append(suggestion)
+
+        for s in adjusted_suggestions:
+            if s:
+                suggestions.append(s)
+
+        # --- 公平仲裁 (新格式: {gini_coefficient, fairness_grade, compensation_list, final_verdict}) ---
+        fairness = results.get("fairness_arbiter", {}) or {}
+        fairness_grade = fairness.get("fairness_grade")
+        fairness_report = fairness.get("final_verdict", "")
+        gini = fairness.get("gini_coefficient")
+
+        # Mark disadvantaged booths from compensation_list
+        compensation_list = fairness.get("compensation_list", []) or []
+        disadvantaged_ids: set = set()
+        for comp in compensation_list:
+            bid = comp.get("booth_id")
+            if bid:
+                disadvantaged_ids.add(bid)
+                # Also add as suggestion
+                reason = comp.get("reason", "")
+                action = comp.get("compensation", "")
+                if action:
+                    suggestions.append(f"「{bid}」{action}（{reason}）" if reason else f"「{bid}」{action}")
+
+        for a in assignments:
+            if a["booth_id"] in disadvantaged_ids:
+                a["needs_compensation"] = True
+                a["h5_priority"] = True
+                a["h5_badge"] = "推荐"
+
+        # --- 首席运营助手 (新格式: {executive_summary, action_checklist, visualization, estimated_improvement}) ---
+        chief = results.get("chief_operations_assistant", {}) or {}
+        executive_summary = chief.get("executive_summary", "")
+        action_checklist = chief.get("action_checklist", {}) or {}
+        estimated_improvement = chief.get("estimated_improvement", "")
+        viz_metrics = (chief.get("visualization", {}) or {}).get("metrics", {}) or {}
+
+        # Merge chief's critical/recommended/compensation into suggestions
+        for item in action_checklist.get("critical", []) or []:
+            action = item.get("action", "")
+            reason = item.get("reason", "")
+            if action:
+                prefix = "🔴 [紧急]" if not action.startswith("🔴") else ""
+                suggestions.append(f"{prefix}{action}" + (f" — {reason}" if reason else ""))
+
+        for item in action_checklist.get("recommended", []) or []:
+            action = item.get("action", "")
+            reason = item.get("reason", "")
+            if action:
+                suggestions.append(f"🟡 {action}" + (f" — {reason}" if reason else ""))
+
+        for item in action_checklist.get("compensation", []) or []:
+            action = item.get("action", "")
+            reason = item.get("reason", "")
+            if action:
+                suggestions.append(f"🟢 {action}" + (f" — {reason}" if reason else ""))
+
+        # Total area
+        boundary = visual_data.get("boundary", {}) or {}
+        total_area = visual_data.get("total_usable_area") or (len(assignments) * 4.0)
+        if not total_area and boundary:
+            total_area = boundary.get("width", 0) * boundary.get("height", 0)
 
         return {
-            "assignments": merged,
+            "assignments": assignments,
             "warnings": warnings,
             "optimization_suggestions": suggestions,
             "total_area_used": total_area,
             "image_width": width,
             "image_height": height,
-            "flow_score": risk.get("flow_score"),
-            "fairness_grade": fairness.get("overall_fairness_grade"),
-            "fairness_report": fairness.get("fairness_report", ""),
+            "flow_score": None,
+            "fairness_grade": fairness_grade,
+            "fairness_report": fairness_report or "",
+            # Chief agent outputs
+            "executive_summary": executive_summary,
+            "action_checklist": action_checklist,
+            "estimated_improvement": estimated_improvement,
+            "gini_coefficient": gini,
+            "metrics": viz_metrics,
+            "visual_analysis": visual_data,
+            "layout_plan": layout,
+            "risk_analysis": risk,
         }
 
     # ------------------------------------------------------------------
@@ -486,11 +784,30 @@ class Orchestrator:
         }
         result = self._mock.process(mock_request)
 
+        # Normalize mock output to match new prompt formats
+        layout_result = result.get("final_layout", result)
+        sketch = []
+        for a in layout_result.get("assignments", []):
+            sketch.append({
+                "booth_id": a.get("booth_id", ""),
+                "name": a.get("team_name", a.get("name", "")),
+                "type": a.get("category", a.get("type", "general")),
+                "x": a.get("x", 0),
+                "y": a.get("y", 0),
+                "w": a.get("width", a.get("w", 2.0)),
+                "h": a.get("height", a.get("h", 2.0)),
+                "reason": "本地推演：网格化分配",
+            })
+        layout_result["layout_sketch"] = sketch
+        # Remove old-format keys to avoid confusion
+        layout_result.pop("assignments", None)
+
         summaries = {
             "Visual Interpreter": "已估算可用面积与主动线（本地推演）",
             "Layout Planner": "已完成网格化摊位分配（本地推演）",
             "Risk & Flow Expert": "已模拟入口人流并给出预警（本地推演）",
             "Fairness Arbiter": "已计算曝光权重并标记需补偿摊位（本地推演）",
+            "Chief Operations Assistant": "已汇总全部专家意见并输出综合运营决策（本地推演）",
         }
         for index, (_, name, name_cn) in enumerate(AGENT_SEQUENCE, start=1):
             yield {
@@ -509,16 +826,8 @@ class Orchestrator:
             }
 
         final_layout = result["final_layout"]
-        assignments = []
-        for a in final_layout.get("assignments", []):
-            assignments.append(
-                {
-                    **a,
-                    "needs_compensation": a.get("needs_compensation", False),
-                    "h5_priority": a.get("needs_compensation", False),
-                    "h5_badge": "推荐" if a.get("needs_compensation") else None,
-                }
-            )
+        sketch = final_layout.get("layout_sketch", []) or []
+        assignments = self._normalize_assignments(sketch, width, height)
 
         yield {
             "type": "final",
@@ -530,8 +839,21 @@ class Orchestrator:
                 "image_width": width,
                 "image_height": height,
                 "flow_score": None,
-                "fairness_grade": None,
-                "fairness_report": "",
+                "fairness_grade": "B",
+                "fairness_report": "总体布局公平性良好，2个偏远摊位已配置补偿（本地推演）",
+                "executive_summary": "布局基本合理，建议优化入口拥堵点并补偿后排摊位",
+                "action_checklist": {
+                    "critical": ["入口E1区域摊位间距过小，建议疏散通道宽度≥2m"],
+                    "recommended": ["将高人气互动项目移至中后部以牵引人流"],
+                    "compensation": ["F-06摊位初始票数+5，安排巡游引流"],
+                },
+                "estimated_improvement": "后排摊位曝光率预估提升35%，公平指数从0.32降至0.19",
+                "gini_coefficient": 0.19,
+                "metrics": {
+                    "space_utilization": "82.5%",
+                    "gini_coefficient": 0.19,
+                    "avg_queue_time": "4.0min",
+                },
             },
         }
 

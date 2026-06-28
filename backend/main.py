@@ -18,7 +18,7 @@ import os
 load_dotenv()
 
 from app.services.orchestrator import orchestrator
-from app.services import history_store
+from app.services import history_store, prompt_store
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -280,6 +280,55 @@ async def delete_history(record_id: str):
 async def clear_history():
     history_store.clear()
     return {"success": True}
+
+
+# ---------------------------------------------------------------------------
+# Prompt management (4 agents)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/prompts")
+async def list_prompts():
+    return prompt_store.get_all()
+
+
+@app.get("/api/prompts/{agent_key}")
+async def get_prompt(agent_key: str):
+    all_prompts = prompt_store.get_all()
+    if agent_key not in all_prompts:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return {"agent_key": agent_key, "prompt": all_prompts[agent_key]}
+
+
+@app.put("/api/prompts/{agent_key}")
+async def update_prompt(agent_key: str, body: Dict[str, Any]):
+    all_prompts = prompt_store.get_all()
+    if agent_key not in all_prompts:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    prompt_text = str(body.get("prompt", ""))
+    prompt_store.set(agent_key, prompt_text)
+    orchestrator.reload_prompts()
+    return {"agent_key": agent_key, "prompt": prompt_text, "updated": True}
+
+
+@app.post("/api/prompts/reset")
+async def reset_all_prompts():
+    prompt_store.reset()
+    orchestrator.reload_prompts()
+    return {"reset": True, "prompts": prompt_store.get_all()}
+
+
+@app.post("/api/prompts/reset/{agent_key}")
+async def reset_one_prompt(agent_key: str):
+    all_prompts = prompt_store.get_all()
+    if agent_key not in all_prompts:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    prompt_store.reset(agent_key)
+    orchestrator.reload_prompts()
+    return {
+        "agent_key": agent_key,
+        "prompt": prompt_store.get(agent_key),
+        "reset": True,
+    }
 
 
 @app.get("/api/agents/status")

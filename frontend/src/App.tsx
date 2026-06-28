@@ -35,7 +35,7 @@ function App() {
     { id: 1, name: '上传平面图', description: '上传你的场地平面图' },
     { id: 2, name: '信息编辑', description: '标明入口、出口与障碍物' },
     { id: 3, name: '导入队伍', description: '导入参展队伍信息' },
-    { id: 4, name: '生成布局', description: 'AI 生成最优布局与分析报告' },
+    { id: 4, name: '生成报告', description: 'AI 生成最优布局与分析报告' },
   ]
 
   // 新窗口虚拟游园页面：?expo=<历史记录ID>
@@ -51,8 +51,8 @@ function App() {
         <div className="max-w-7xl mx-auto px-4 py-4">
           <div className="flex items-center justify-between">
             <div>
-              <h1 className="text-2xl font-bold text-gray-900">SmartFair AI</h1>
-              <p className="text-sm text-gray-600">智能游园全流程策划助手</p>
+              <h1 className="text-2xl font-bold text-gray-900">RaceCraft</h1>
+              <p className="text-sm text-gray-600">赛事/活动AI运营助手</p>
             </div>
             <div className="flex items-center gap-3">
               <button
@@ -73,7 +73,7 @@ function App() {
 
       {view === 'history' ? (
         <main className="max-w-5xl mx-auto px-4 py-8">
-          <HistoryView onBack={() => setView('workflow')} />
+          <HistoryView onBack={() => { setCurrentStep(1); setView('workflow') }} />
         </main>
       ) : (
       <>

@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react'
 import { Annotation, Team } from '../App'
+import AgentCollabPanel, { LogEntry } from './AgentCollabPanel'
 
 interface LayoutGeneratorProps {
   annotations: Annotation[]
@@ -7,15 +8,6 @@ interface LayoutGeneratorProps {
   rules: string[]
   imageUrl: string | null
   onBack: () => void
-}
-
-interface AgentLogEntry {
-  agent: string
-  agentCn?: string
-  model?: string
-  thinking: string
-  summary?: string
-  done: boolean
 }
 
 const LayoutGenerator: React.FC<LayoutGeneratorProps> = ({
@@ -28,9 +20,11 @@ const LayoutGenerator: React.FC<LayoutGeneratorProps> = ({
   const [isGenerating, setIsGenerating] = useState(false)
   const [layout, setLayout] = useState<any>(null)
   const [error, setError] = useState<string | null>(null)
-  const [log, setLog] = useState<AgentLogEntry[]>([])
-  const [mode, setMode] = useState<'live' | 'mock' | null>(null)
+  const [log, setLog] = useState<LogEntry[]>([])
   const [expoId, setExpoId] = useState<string | null>(null)
+  const [flowScore, setFlowScore] = useState<number | undefined>(undefined)
+  const [fairnessGrade, setFairnessGrade] = useState<string | undefined>(undefined)
+  const [fairnessReport, setFairnessReport] = useState<string | undefined>(undefined)
   const logEndRef = useRef<HTMLDivElement>(null)
 
   const scrollLog = () => {
@@ -61,9 +55,6 @@ const LayoutGenerator: React.FC<LayoutGeneratorProps> = ({
 
   const handleEvent = (event: any) => {
     switch (event.type) {
-      case 'mode':
-        setMode(event.mode)
-        break
       case 'agent_start':
         setLog((prev) => [
           ...prev,
@@ -108,6 +99,9 @@ const LayoutGenerator: React.FC<LayoutGeneratorProps> = ({
         break
       case 'final':
         setLayout(event.layout)
+        setFlowScore(event.layout.flow_score)
+        setFairnessGrade(event.layout.fairness_grade)
+        setFairnessReport(event.layout.fairness_report)
         saveHistory(event.layout)
         break
       case 'error':
@@ -129,8 +123,10 @@ const LayoutGenerator: React.FC<LayoutGeneratorProps> = ({
     setError(null)
     setLayout(null)
     setLog([])
-    setMode(null)
     setExpoId(null)
+    setFlowScore(undefined)
+    setFairnessGrade(undefined)
+    setFairnessReport(undefined)
 
     const { w, h } = imageUrl ? await measureImage(imageUrl) : { w: 800, h: 600 }
 
@@ -183,7 +179,7 @@ const LayoutGenerator: React.FC<LayoutGeneratorProps> = ({
           '——已切换到本地演示数据'
       )
       // Offline demo fallback: synthesize a layout so the flow still completes.
-      const mockLayout = {
+      const mockLayout: any = {
         assignments: teams.map((team, i) => ({
           team_name: team.name,
           booth_id: `B${i + 1}`,
@@ -201,23 +197,25 @@ const LayoutGenerator: React.FC<LayoutGeneratorProps> = ({
         optimization_suggestions: ['将入口排队区拓宽 2 米', '把抽奖摊位移近出口'],
         total_area_used: teams.length * 4,
         image_width: 800,
-        image_height: 600
+        image_height: 600,
+        flow_score: 72,
+        fairness_grade: 'B',
+        fairness_report: '总体布局公平性良好。靠近入口的摊位曝光度较高，2 个偏远摊位已通过虚拟展置顶和推荐徽章进行补偿，可有效平衡各队伍参展体验。'
       }
-      setMode('mock')
       setLayout(mockLayout)
+      setFlowScore(mockLayout.flow_score)
+      setFairnessGrade(mockLayout.fairness_grade)
+      setFairnessReport(mockLayout.fairness_report)
       saveHistory(mockLayout)
     } finally {
       setIsGenerating(false)
     }
   }
 
-  const viewW = layout?.image_width ?? 800
-  const viewH = layout?.image_height ?? 600
-
   return (
     <div className="card">
       <div className="flex items-center justify-between mb-4">
-        <h2 className="text-xl font-semibold">AI 生成布局</h2>
+        <h2 className="text-xl font-semibold">AI 生成分析</h2>
         <button
           onClick={onBack}
           disabled={isGenerating}
@@ -227,7 +225,7 @@ const LayoutGenerator: React.FC<LayoutGeneratorProps> = ({
         </button>
       </div>
       <p className="text-gray-600 mb-6">
-        四个专家 Agent 将依次解析场地、规划布局、推演人流并仲裁公平性。
+        五个专家 Agent 将依次解析场地、规划布局、推演人流、仲裁公平性并输出综合决策。
       </p>
 
       {/* Generate Button */}
@@ -248,54 +246,15 @@ const LayoutGenerator: React.FC<LayoutGeneratorProps> = ({
         </button>
       </div>
 
-      {/* Live agent reasoning log */}
-      {(isGenerating || log.length > 0) && (
-        <div className="mb-6">
-          <div className="flex items-center justify-between mb-2">
-            <h3 className="font-semibold">🧠 Agent 推演日志</h3>
-            {mode && (
-              <span
-                className={`text-xs px-2 py-0.5 rounded-full ${
-                  mode === 'live'
-                    ? 'bg-green-100 text-green-700'
-                    : 'bg-gray-100 text-gray-600'
-                }`}
-              >
-                {mode === 'live' ? '实时模型推演' : '本地演示推演'}
-              </span>
-            )}
-          </div>
-          <div className="bg-gray-900 text-gray-100 rounded-lg p-4 max-h-72 overflow-y-auto font-mono text-xs space-y-3">
-            {log.map((entry, i) => (
-              <div key={i}>
-                <div className="flex items-center gap-2">
-                  {entry.done ? (
-                    <span className="text-green-400">✓</span>
-                  ) : (
-                    <span className="animate-pulse text-blue-400">▶</span>
-                  )}
-                  <span className="text-blue-300 font-semibold">
-                    {entry.agentCn || entry.agent}
-                  </span>
-                  {entry.model && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-700 text-gray-300">
-                      {entry.model}
-                    </span>
-                  )}
-                </div>
-                {entry.thinking && (
-                  <p className="text-gray-400 whitespace-pre-wrap mt-1 pl-5">
-                    {entry.thinking}
-                  </p>
-                )}
-                {entry.summary && (
-                  <p className="text-emerald-300 mt-1 pl-5">→ {entry.summary}</p>
-                )}
-              </div>
-            ))}
-            <div ref={logEndRef} />
-          </div>
-        </div>
+      {/* ── 多智能体协作状态栏 ── */}
+      {(isGenerating || log.length > 0 || layout) && (
+        <AgentCollabPanel
+          log={log}
+          layout={layout}
+          flowScore={flowScore}
+          fairnessGrade={fairnessGrade}
+          fairnessReport={fairnessReport}
+        />
       )}
 
       {error && (
@@ -307,140 +266,7 @@ const LayoutGenerator: React.FC<LayoutGeneratorProps> = ({
       {/* Results */}
       {layout && (
         <div className="space-y-6">
-          {/* Summary Stats */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <div className="bg-blue-50 p-4 rounded-lg text-center">
-              <p className="text-2xl font-bold text-blue-600">{layout.assignments.length}</p>
-              <p className="text-sm text-gray-600">已分配摊位</p>
-            </div>
-            <div className="bg-green-50 p-4 rounded-lg text-center">
-              <p className="text-2xl font-bold text-green-600">{layout.total_area_used}m²</p>
-              <p className="text-sm text-gray-600">占用总面积</p>
-            </div>
-            <div className="bg-yellow-50 p-4 rounded-lg text-center">
-              <p className="text-2xl font-bold text-yellow-600">{layout.warnings.length}</p>
-              <p className="text-sm text-gray-600">风险预警</p>
-            </div>
-            <div className="bg-purple-50 p-4 rounded-lg text-center">
-              <p className="text-2xl font-bold text-purple-600">{layout.optimization_suggestions.length}</p>
-              <p className="text-sm text-gray-600">优化建议</p>
-            </div>
-          </div>
-
-          {/* Visual Layout */}
-          {imageUrl && (
-            <div className="bg-gray-50 rounded-lg p-4">
-              <h3 className="font-semibold mb-3">生成布局可视化</h3>
-              <div className="relative border-2 border-gray-300 rounded-lg overflow-hidden bg-white">
-                <img src={imageUrl} alt="带布局的平面图" className="w-full h-auto" />
-                <svg
-                  className="absolute top-0 left-0 w-full h-full"
-                  viewBox={`0 0 ${viewW} ${viewH}`}
-                  preserveAspectRatio="xMidYMid meet"
-                >
-                  {layout.assignments.map((assignment: any, i: number) => (
-                    <g key={i}>
-                      <rect
-                        x={assignment.x}
-                        y={assignment.y}
-                        width={assignment.width}
-                        height={assignment.height}
-                        fill={
-                          assignment.needs_compensation
-                            ? 'rgba(245, 158, 11, 0.6)'
-                            : 'rgba(59, 130, 246, 0.6)'
-                        }
-                        stroke={assignment.needs_compensation ? '#d97706' : '#2563eb'}
-                        strokeWidth="2"
-                        rx="4"
-                      />
-                      <text
-                        x={assignment.x + assignment.width / 2}
-                        y={assignment.y + assignment.height / 2}
-                        textAnchor="middle"
-                        dominantBaseline="middle"
-                        fill="white"
-                        fontSize="12"
-                        fontWeight="bold"
-                      >
-                        {assignment.booth_id}
-                      </text>
-                    </g>
-                  ))}
-                </svg>
-              </div>
-            </div>
-          )}
-
-          {/* 最终分析报告（汇总四个智能体的结论） */}
-          <div className="bg-white border-2 border-primary-100 rounded-lg p-5">
-            <h3 className="text-lg font-bold mb-4">📋 最终分析报告</h3>
-
-            {log.filter((e) => e.done && e.summary).length > 0 && (
-              <div className="space-y-2 mb-4">
-                {log
-                  .filter((e) => e.done && e.summary)
-                  .map((e, i) => (
-                    <div key={i} className="flex gap-2 text-sm">
-                      <span className="font-semibold text-primary-700 shrink-0">
-                        {i + 1}. {e.agentCn || e.agent}：
-                      </span>
-                      <span className="text-gray-700">{e.summary}</span>
-                    </div>
-                  ))}
-              </div>
-            )}
-
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4 text-center">
-              <div className="bg-gray-50 rounded-lg py-2">
-                <p className="text-xs text-gray-500">摊位数</p>
-                <p className="font-bold text-gray-900">{layout.assignments.length}</p>
-              </div>
-              <div className="bg-gray-50 rounded-lg py-2">
-                <p className="text-xs text-gray-500">占用面积</p>
-                <p className="font-bold text-gray-900">{layout.total_area_used}m²</p>
-              </div>
-              <div className="bg-gray-50 rounded-lg py-2">
-                <p className="text-xs text-gray-500">人流评分</p>
-                <p className="font-bold text-gray-900">{layout.flow_score ?? '—'}</p>
-              </div>
-              <div className="bg-gray-50 rounded-lg py-2">
-                <p className="text-xs text-gray-500">公平评级</p>
-                <p className="font-bold text-gray-900">{layout.fairness_grade ?? '—'}</p>
-              </div>
-            </div>
-
-            {layout.fairness_report && (
-              <div className="bg-indigo-50 rounded-lg p-3 text-sm text-indigo-800">
-                <span className="font-semibold">公平性结论：</span>
-                {layout.fairness_report}
-              </div>
-            )}
-          </div>
-
-          {/* Warnings */}
-          {layout.warnings.length > 0 && (
-            <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-4">
-              <h3 className="font-semibold text-yellow-900 mb-2">⚠️ 风险预警</h3>
-              <ul className="space-y-1 text-sm text-yellow-800">
-                {layout.warnings.map((warning: string, i: number) => (
-                  <li key={i}>• {warning}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {/* Optimization Suggestions */}
-          {layout.optimization_suggestions.length > 0 && (
-            <div className="bg-green-50 border border-green-200 rounded-lg p-4">
-              <h3 className="font-semibold text-green-900 mb-2">💡 优化建议</h3>
-              <ul className="space-y-1 text-sm text-green-800">
-                {layout.optimization_suggestions.map((suggestion: string, i: number) => (
-                  <li key={i}>• {suggestion}</li>
-                ))}
-              </ul>
-            </div>
-          )}
+          {/* Visualization — hidden per product requirement */}
 
           {/* Action Buttons */}
           <div className="flex gap-4 flex-wrap">

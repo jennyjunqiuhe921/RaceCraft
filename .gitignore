@@ -54,3 +54,7 @@ Thumbs.db
 
 # 历史记录本地存储
 backend/data/
+
+# Test artifacts
+test-floorplan.png
+新增需求.md

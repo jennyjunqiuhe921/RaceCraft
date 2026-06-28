@@ -83,24 +83,51 @@ const CanvasAnnotator: React.FC<CanvasAnnotatorProps> = ({
   const redrawCanvas = useCallback(() => {
     const canvas = canvasRef.current
     const img = imageRef.current
-    if (!canvas || !img || !imageLoaded) return
+    if (!canvas || !img || !imageLoaded) {
+      console.log('[CanvasAnnotator] redrawCanvas: skipped', {
+        hasCanvas: !!canvas,
+        hasImage: !!img,
+        imageLoaded,
+      })
+      return
+    }
 
     const ctx = canvas.getContext('2d')
-    if (!ctx) return
+    if (!ctx) {
+      console.error('[CanvasAnnotator] redrawCanvas: cannot get 2d context')
+      return
+    }
 
     ctx.clearRect(0, 0, canvas.width, canvas.height)
     ctx.drawImage(img, 0, 0)
     annotations.forEach(annotation => drawAnnotation(ctx, annotation))
+    console.log('[CanvasAnnotator] redrawCanvas: done', {
+      canvasWidth: canvas.width,
+      canvasHeight: canvas.height,
+      annotationCount: annotations.length,
+    })
   }, [annotations, drawAnnotation, imageLoaded])
 
   const computeFitZoom = useCallback(() => {
     const container = containerRef.current
     const img = imageRef.current
-    if (!container || !img || !img.width || !img.height) return 1
+    if (!container || !img || !img.width || !img.height) {
+      console.log('[CanvasAnnotator] computeFitZoom: missing container or image', {
+        hasContainer: !!container,
+        hasImage: !!img,
+        imgWidth: img?.width,
+        imgHeight: img?.height,
+        containerWidth: container?.clientWidth,
+        containerHeight: container?.clientHeight,
+      })
+      return 1
+    }
     const availW = container.clientWidth - 4
     const availH = CANVAS_MAX_HEIGHT
     const z = Math.min(availW / img.width, availH / img.height, 1)
-    return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(z * 100) / 100))
+    const result = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(z * 100) / 100))
+    console.log('[CanvasAnnotator] computeFitZoom:', { availW, availH, imgWidth: img.width, imgHeight: img.height, raw: z, result })
+    return result
   }, [])
 
   const fitToWindow = useCallback(() => {
@@ -119,8 +146,13 @@ const CanvasAnnotator: React.FC<CanvasAnnotatorProps> = ({
       setImageSize({ width: img.width, height: img.height })
       setImageLoaded(true)
       // Auto-fit the whole plan into view once the image dimensions are known.
-      requestAnimationFrame(() => setZoom(computeFitZoom()))
+      requestAnimationFrame(() => {
+        const z = computeFitZoom()
+        console.log('[CanvasAnnotator] image loaded', img.width, 'x', img.height, 'zoom=', z)
+        setZoom(z)
+      })
     }
+    img.onerror = (e) => console.error('[CanvasAnnotator] image failed to load', e)
     img.src = imageUrl
   }, [imageUrl, computeFitZoom])
 
@@ -453,8 +485,8 @@ const CanvasAnnotator: React.FC<CanvasAnnotatorProps> = ({
             onMouseLeave={handleMouseLeave}
             className={imageLoaded ? 'block' : 'hidden'}
             style={{
-              width: '100%',
-              height: '100%',
+              width: imageLoaded ? imageSize.width * zoom : undefined,
+              height: imageLoaded ? imageSize.height * zoom : undefined,
               cursor: getCursor(),
             }}
           />

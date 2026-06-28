@@ -1,6 +1,6 @@
-# SmartFair AI 🏛️
+# RaceCraft 🏛️
 
-> **智能游园全流程策划助手** - Intelligent Event Layout Planning Assistant
+> **赛事/活动AI运营助手** - Intelligent Event Layout Planning Assistant
 
 ## 📋 Overview
 
